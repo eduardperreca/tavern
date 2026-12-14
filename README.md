@@ -13,9 +13,9 @@ Early MVP. Works today:
 - Spaces as a Discord-style server bar (subspaces folded in), Home for rooms outside any space
 - Room history with "Load older" scrollback, live via sync
 - Sending plain-text messages (end-to-end encrypted rooms included)
+- Unlocking older encrypted history with your recovery key; keys are fetched from backup on demand
 
-Not yet: media, replies, reactions, device verification.
-Without verification or key backup, a fresh login cannot read encrypted history sent before it.
+Not yet: media, replies, reactions, emoji device verification.
 
 ## Run
 

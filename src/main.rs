@@ -12,6 +12,7 @@ use matrix_sdk::{
     Client, Room,
     authentication::matrix::MatrixSession,
     config::SyncSettings,
+    encryption::{BackupDownloadStrategy, EncryptionSettings, recovery::RecoveryState},
     deserialized_responses::SyncOrStrippedState,
     room::MessagesOptions,
     ruma::{
@@ -71,6 +72,7 @@ struct App {
     /// Pagination token for history before `lines`; None once we reach the room's start.
     older: Option<String>,
     draft: String,
+    recovery_key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +94,9 @@ enum Msg {
     Draft(String),
     Send,
     Sent(Result<(), String>),
+    RecoveryKey(String),
+    Recover,
+    Recovered(Result<(), String>),
 }
 
 impl App {
@@ -188,6 +193,25 @@ impl App {
             }
             Msg::Sent(Ok(())) => {}
             Msg::Sent(Err(e)) => self.status = format!("Send failed: {e}"),
+            Msg::RecoveryKey(s) => self.recovery_key = s,
+            Msg::Recover => {
+                let client = self.client.clone().unwrap();
+                let key = std::mem::take(&mut self.recovery_key);
+                self.status = "Unlocking history…".into();
+                return Task::perform(
+                    async move { client.encryption().recovery().recover(key.trim()).await },
+                    |r| Msg::Recovered(r.map_err(|e| e.to_string())),
+                );
+            }
+            Msg::Recovered(Err(e)) => self.status = format!("Recovery failed: {e}"),
+            Msg::Recovered(Ok(())) => {
+                // Keys come from the backup as each event fails to decrypt, so a reopened
+                // room may need one more refresh before old messages show.
+                self.status = "History unlocked. Reopen a room if it still shows encrypted messages.".into();
+                if let Some(id) = self.selected.clone() {
+                    return load_lines_task(self.client.clone().unwrap(), id);
+                }
+            }
         }
         Task::none()
     }
@@ -251,7 +275,18 @@ impl App {
             composer = composer.on_input(Msg::Draft).on_submit(Msg::Send);
         }
 
-        let main = column![timeline, composer, text(&self.status).size(12)].spacing(8).padding(8);
+        let mut main = column![timeline, composer, text(&self.status).size(12)].spacing(8).padding(8);
+        let needs_recovery = self.client.as_ref().is_some_and(|c| c.encryption().recovery().state() == RecoveryState::Incomplete);
+        if needs_recovery {
+            main = main.push(row![
+                text_input("Recovery key, to read older encrypted messages", &self.recovery_key)
+                    .secure(true)
+                    .on_input(Msg::RecoveryKey)
+                    .on_submit(Msg::Recover),
+                button("Unlock").on_press(Msg::Recover),
+            ]
+            .spacing(8));
+        }
         row![space_bar, room_list, main].height(Fill).into()
     }
 }
@@ -268,11 +303,7 @@ async fn login(homeserver: String, user: String, password: String) -> anyhow::Re
         .take(43) // ~256 bits
         .map(char::from)
         .collect();
-    let client = Client::builder()
-        .server_name_or_homeserver_url(homeserver)
-        .sqlite_store(dir.join("store"), Some(&passphrase))
-        .build()
-        .await?;
+    let client = client_builder(&passphrase).server_name_or_homeserver_url(homeserver).build().await?;
     client
         .matrix_auth()
         .login_username(&user, &password)
@@ -289,6 +320,16 @@ async fn login(homeserver: String, user: String, password: String) -> anyhow::Re
     Ok(client)
 }
 
+fn client_builder(passphrase: &str) -> matrix_sdk::ClientBuilder {
+    Client::builder()
+        .sqlite_store(data_dir().join("store"), Some(passphrase))
+        .with_encryption_settings(EncryptionSettings {
+            auto_enable_cross_signing: true,
+            auto_enable_backups: true,
+            backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+        })
+}
+
 /// Access token and store passphrase live in the OS keychain, never on disk.
 fn keychain() -> keyring::Result<keyring::Entry> {
     keyring::Entry::new("tavern", "session")
@@ -299,11 +340,7 @@ async fn restore(saved: String) -> anyhow::Result<Client> {
     let session: MatrixSession = serde_json::from_value(saved["session"].clone())?;
     let field = |k: &str| saved[k].as_str().ok_or_else(|| anyhow::anyhow!("keychain entry has no {k}"));
 
-    let client = Client::builder()
-        .homeserver_url(field("homeserver")?)
-        .sqlite_store(data_dir().join("store"), Some(field("passphrase")?))
-        .build()
-        .await?;
+    let client = client_builder(field("passphrase")?).homeserver_url(field("homeserver")?).build().await?;
     client.restore_session(session).await?;
     Ok(client)
 }
