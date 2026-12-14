@@ -91,9 +91,13 @@ enum Msg {
 impl App {
     fn boot() -> (Self, Task<Msg>) {
         let mut app = App { homeserver: "matrix.org".into(), ..Default::default() };
-        if data_dir().join("session.json").exists() {
-            app.status = "Restoring session…".into();
-            return (app, Task::perform(restore(), |r| Msg::LoggedIn(r.map_err(|e| e.to_string()))));
+        match keychain().and_then(|k| k.get_password()) {
+            Ok(saved) => {
+                app.status = "Restoring session…".into();
+                return (app, Task::perform(restore(saved), |r| Msg::LoggedIn(r.map_err(|e| e.to_string()))));
+            }
+            Err(keyring::Error::NoEntry) => {}
+            Err(e) => app.status = format!("Keychain unavailable: {e}"),
         }
         (app, Task::none())
     }
@@ -221,13 +225,18 @@ impl App {
 async fn login(homeserver: String, user: String, password: String) -> anyhow::Result<Client> {
     let dir = data_dir();
     // A new login is a new E2EE device, so an old crypto store would not match it.
+    let _ = keychain().and_then(|k| k.delete_credential());
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     restrict(&dir)?;
 
+    let passphrase: String = rand::Rng::sample_iter(rand::thread_rng(), rand::distributions::Alphanumeric)
+        .take(43) // ~256 bits
+        .map(char::from)
+        .collect();
     let client = Client::builder()
         .server_name_or_homeserver_url(homeserver)
-        .sqlite_store(dir.join("store"), None)
+        .sqlite_store(dir.join("store"), Some(&passphrase))
         .build()
         .await?;
     client
@@ -237,28 +246,34 @@ async fn login(homeserver: String, user: String, password: String) -> anyhow::Re
         .await?;
 
     let session = client.matrix_auth().session().expect("logged in");
-    let saved = serde_json::json!({ "homeserver": client.homeserver().to_string(), "session": session });
-    fs::write(dir.join("session.json"), saved.to_string())?;
+    let saved = serde_json::json!({
+        "homeserver": client.homeserver().to_string(),
+        "session": session,
+        "passphrase": passphrase,
+    });
+    keychain()?.set_password(&saved.to_string())?;
     Ok(client)
 }
 
-async fn restore() -> anyhow::Result<Client> {
-    let dir = data_dir();
-    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("session.json"))?)?;
+/// Access token and store passphrase live in the OS keychain, never on disk.
+fn keychain() -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("tavern", "session")
+}
+
+async fn restore(saved: String) -> anyhow::Result<Client> {
+    let saved: serde_json::Value = serde_json::from_str(&saved)?;
     let session: MatrixSession = serde_json::from_value(saved["session"].clone())?;
-    let homeserver = saved["homeserver"].as_str().ok_or_else(|| anyhow::anyhow!("session.json has no homeserver"))?;
+    let field = |k: &str| saved[k].as_str().ok_or_else(|| anyhow::anyhow!("keychain entry has no {k}"));
 
     let client = Client::builder()
-        .homeserver_url(homeserver)
-        .sqlite_store(dir.join("store"), None)
+        .homeserver_url(field("homeserver")?)
+        .sqlite_store(data_dir().join("store"), Some(field("passphrase")?))
         .build()
         .await?;
     client.restore_session(session).await?;
     Ok(client)
 }
 
-// ponytail: access token and store sit unencrypted in a 0700 dir; put a store
-// passphrase in the OS keychain (keyring crate) before a public release.
 #[cfg(unix)]
 fn restrict(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;

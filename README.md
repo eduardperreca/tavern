@@ -23,7 +23,7 @@ Without verification or key backup, a fresh login cannot read encrypted history 
 cargo run --release
 ```
 
-Session and store live in `~/.tavern` (mode 0700). The access token and store are not encrypted on disk yet.
+The access token and a random store passphrase live in the OS keychain (Keychain, Credential Manager, Secret Service). `~/.tavern` holds only the encrypted store.
 
 ## License
 
