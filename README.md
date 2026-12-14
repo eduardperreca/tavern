@@ -10,11 +10,11 @@ Built on [matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk) and [i
 Early MVP. Works today:
 
 - Password login, session restored on restart
-- Joined rooms in a sidebar
+- Spaces as a Discord-style server bar (subspaces folded in), Home for rooms outside any space
 - Last 50 messages of the open room, live via sync
 - Sending plain-text messages (end-to-end encrypted rooms included)
 
-Not yet: spaces as a server sidebar, scrollback, media, replies, reactions, device verification.
+Not yet: scrollback, media, replies, reactions, device verification.
 Without verification or key backup, a fresh login cannot read encrypted history sent before it.
 
 ## Run

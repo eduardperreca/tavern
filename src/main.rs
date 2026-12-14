@@ -1,18 +1,25 @@
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+    time::Duration,
+};
 
 use iced::futures::{Stream, stream};
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Fill, Task};
 use matrix_sdk::{
-    Client,
+    Client, Room,
     authentication::matrix::MatrixSession,
     config::SyncSettings,
+    deserialized_responses::SyncOrStrippedState,
     room::MessagesOptions,
     ruma::{
         OwnedRoomId, UInt,
         events::{
-            AnySyncMessageLikeEvent, AnySyncTimelineEvent,
+            AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncStateEvent,
             room::message::{MessageType, RoomMessageEventContent},
+            space::child::SpaceChildEventContent,
         },
     },
 };
@@ -34,6 +41,14 @@ struct RoomItem {
 }
 
 #[derive(Debug, Clone)]
+struct SpaceItem {
+    id: OwnedRoomId,
+    name: String,
+    /// Every room reachable from this space, subspaces flattened.
+    rooms: HashSet<OwnedRoomId>,
+}
+
+#[derive(Debug, Clone)]
 struct Line {
     sender: String,
     body: String,
@@ -47,6 +62,9 @@ struct App {
     status: String,
     client: Option<Client>,
     rooms: Vec<RoomItem>,
+    spaces: Vec<SpaceItem>,
+    /// None = Home: rooms that belong to no space.
+    space: Option<OwnedRoomId>,
     selected: Option<OwnedRoomId>,
     lines: Vec<Line>,
     draft: String,
@@ -59,8 +77,10 @@ enum Msg {
     Password(String),
     Login,
     LoggedIn(Result<Client, String>),
-    Synced(Result<(), String>),
-    Rooms(Vec<RoomItem>),
+    /// Ok carries the joined rooms this sync touched.
+    Synced(Result<Vec<OwnedRoomId>, String>),
+    Lists(Vec<RoomItem>, Vec<SpaceItem>),
+    SelectSpace(Option<OwnedRoomId>),
     Select(OwnedRoomId),
     Lines(OwnedRoomId, Result<Vec<Line>, String>),
     Draft(String),
@@ -95,18 +115,25 @@ impl App {
                 return Task::run(sync_loop(client), Msg::Synced);
             }
             Msg::Synced(Err(e)) => self.status = format!("Sync error: {e}"),
-            Msg::Synced(Ok(())) => {
+            Msg::Synced(Ok(touched)) => {
                 self.status.clear();
                 let client = self.client.clone().unwrap();
-                let mut tasks = vec![Task::perform(load_rooms(client.clone()), Msg::Rooms)];
-                // ponytail: refetches the open room's last 50 events on every sync; switch to
-                // matrix-sdk-ui Timeline when we need scrollback, edits or reactions.
-                if let Some(id) = self.selected.clone() {
+                let mut tasks = vec![Task::perform(load_lists(client.clone()), |(r, s)| Msg::Lists(r, s))];
+                // ponytail: refetches the open room's last 50 events when it changes; switch to
+                // matrix-sdk-ui Timeline when we need edits, reactions or local echo.
+                if let Some(id) = self.selected.clone().filter(|id| touched.contains(id)) {
                     tasks.push(load_lines_task(client, id));
                 }
                 return Task::batch(tasks);
             }
-            Msg::Rooms(rooms) => self.rooms = rooms,
+            Msg::Lists(rooms, spaces) => {
+                self.rooms = rooms;
+                self.spaces = spaces;
+                if self.space.as_ref().is_some_and(|s| !self.spaces.iter().any(|x| &x.id == s)) {
+                    self.space = None; // we left that space
+                }
+            }
+            Msg::SelectSpace(space) => self.space = space,
             Msg::Select(id) => {
                 self.selected = Some(id.clone());
                 self.lines.clear();
@@ -152,11 +179,27 @@ impl App {
             return container(form).center(Fill).into();
         }
 
-        let sidebar = scrollable(column(self.rooms.iter().map(|r| {
+        let space_button = |label: String, target: Option<OwnedRoomId>| {
+            let style = if target == self.space { button::primary } else { button::secondary };
+            button(text(label).center()).style(style).width(48).height(48).on_press(Msg::SelectSpace(target))
+        };
+        let space_bar = scrollable(
+            column(std::iter::once(space_button("⌂".into(), None).into()).chain(
+                self.spaces.iter().map(|s| space_button(initials(&s.name), Some(s.id.clone())).into()),
+            ))
+            .spacing(8)
+            .padding(8),
+        );
+
+        let visible: Box<dyn Fn(&RoomItem) -> bool> = match self.spaces.iter().find(|s| Some(&s.id) == self.space.as_ref()) {
+            Some(space) => Box::new(|r| space.rooms.contains(&r.id)),
+            None => Box::new(|r| !self.spaces.iter().any(|s| s.rooms.contains(&r.id))),
+        };
+        let room_list = scrollable(column(self.rooms.iter().filter(|r| visible(r)).map(|r| {
             let label = if Some(&r.id) == self.selected.as_ref() { format!("# {}", r.name) } else { r.name.clone() };
             button(text(label)).style(button::text).width(Fill).on_press(Msg::Select(r.id.clone())).into()
         })))
-        .width(240);
+        .width(220);
 
         let timeline = scrollable(
             column(self.lines.iter().map(|l| column![text(&l.sender).size(12), text(&l.body)].into())).spacing(10),
@@ -171,7 +214,7 @@ impl App {
         }
 
         let main = column![timeline, composer, text(&self.status).size(12)].spacing(8).padding(8);
-        row![sidebar, main].height(Fill).into()
+        row![space_bar, room_list, main].height(Fill).into()
     }
 }
 
@@ -227,11 +270,11 @@ fn restrict(_: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn sync_loop(client: Client) -> impl Stream<Item = Result<(), String>> {
+fn sync_loop(client: Client) -> impl Stream<Item = Result<Vec<OwnedRoomId>, String>> {
     stream::unfold(client, |client| async move {
         let settings = SyncSettings::default().timeout(Duration::from_secs(30));
         let res = match client.sync_once(settings).await {
-            Ok(_) => Ok(()),
+            Ok(r) => Ok(r.rooms.joined.into_keys().collect()),
             Err(e) => {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 Err(e.to_string())
@@ -241,18 +284,69 @@ fn sync_loop(client: Client) -> impl Stream<Item = Result<(), String>> {
     })
 }
 
-async fn load_rooms(client: Client) -> Vec<RoomItem> {
+async fn load_lists(client: Client) -> (Vec<RoomItem>, Vec<SpaceItem>) {
     let mut rooms = Vec::new();
-    // ponytail: spaces are hidden, not grouped; Discord-style space sidebar is the next step.
-    for room in client.joined_rooms().into_iter().filter(|r| !r.is_space()) {
+    let mut spaces = Vec::new();
+    let mut children = HashMap::new();
+    for room in client.joined_rooms() {
+        let id = room.room_id().to_owned();
         let name = match room.display_name().await {
             Ok(n) => n.to_string(),
-            Err(_) => room.room_id().to_string(),
+            Err(_) => id.to_string(),
         };
-        rooms.push(RoomItem { id: room.room_id().to_owned(), name });
+        if room.is_space() {
+            children.insert(id.clone(), space_children(&room).await);
+            spaces.push((id, name));
+        } else {
+            rooms.push(RoomItem { id, name });
+        }
     }
     rooms.sort_by_key(|r| r.name.to_lowercase());
-    rooms
+
+    // Like Discord, only top-level spaces get an icon; subspaces fold into their parent.
+    // ponytail: spaces that only nest inside each other (a cycle) vanish from the bar.
+    let nested: HashSet<_> = children.values().flatten().cloned().collect();
+    let mut spaces: Vec<_> = spaces
+        .into_iter()
+        .filter(|(id, _)| !nested.contains(id))
+        .map(|(id, name)| SpaceItem { rooms: descendants(&id, &children), id, name })
+        .collect();
+    spaces.sort_by_key(|s| s.name.to_lowercase());
+    (rooms, spaces)
+}
+
+async fn space_children(space: &Room) -> Vec<OwnedRoomId> {
+    let Ok(events) = space.get_state_events_static::<SpaceChildEventContent>().await else {
+        return Vec::new();
+    };
+    events
+        .into_iter()
+        .filter_map(|raw| match raw.deserialize().ok()? {
+            // A child without `via` is a removed child (spec: m.space.child).
+            SyncOrStrippedState::Sync(SyncStateEvent::Original(ev)) if !ev.content.via.is_empty() => {
+                Some(ev.state_key)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// All rooms reachable from `root`. Matrix allows cycles, so track what we've seen.
+fn descendants(root: &OwnedRoomId, children: &HashMap<OwnedRoomId, Vec<OwnedRoomId>>) -> HashSet<OwnedRoomId> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        for child in children.get(id).into_iter().flatten() {
+            if seen.insert(child.clone()) {
+                stack.push(child);
+            }
+        }
+    }
+    seen
+}
+
+fn initials(name: &str) -> String {
+    name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase()
 }
 
 fn load_lines_task(client: Client, id: OwnedRoomId) -> Task<Msg> {
@@ -293,4 +387,31 @@ async fn send(client: Client, id: OwnedRoomId, body: String) -> anyhow::Result<(
     let room = client.get_room(&id).ok_or_else(|| anyhow::anyhow!("unknown room"))?;
     room.send(RoomMessageEventContent::text_plain(body)).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(s: &str) -> OwnedRoomId {
+        OwnedRoomId::try_from(format!("!{s}:example.org")).unwrap()
+    }
+
+    #[test]
+    fn descendants_flattens_subspaces_and_survives_cycles() {
+        let children = HashMap::from([
+            (id("space"), vec![id("general"), id("sub")]),
+            (id("sub"), vec![id("dev"), id("space")]), // cycle back to the root
+        ]);
+        let got = descendants(&id("space"), &children);
+        let want = HashSet::from([id("general"), id("sub"), id("dev"), id("space")]);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn initials_takes_first_letter_of_two_words() {
+        assert_eq!(initials("rust lang italia"), "RL");
+        assert_eq!(initials("matrix"), "M");
+        assert_eq!(initials(""), "");
+    }
 }
