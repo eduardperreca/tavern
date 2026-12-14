@@ -25,6 +25,15 @@ cargo run --release
 
 The access token and a random store passphrase live in the OS keychain (Keychain, Credential Manager, Secret Service). `~/.tavern` holds only the encrypted store.
 
+`TAVERN_DIR=/some/dir cargo run` runs a separate profile, e.g. a second account.
+
+## Test
+
+```sh
+cargo test                                   # unit tests
+scripts/dev-server.sh && cargo test -- --ignored   # end-to-end against a throwaway Synapse in Docker
+```
+
 ## License
 
 MIT

@@ -31,8 +31,12 @@ fn main() -> iced::Result {
         .run()
 }
 
+/// `TAVERN_DIR` picks a profile, so two accounts can run side by side.
 fn data_dir() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").expect("HOME not set")).join(".tavern")
+    match std::env::var_os("TAVERN_DIR") {
+        Some(dir) => dir.into(),
+        None => PathBuf::from(std::env::var("HOME").expect("HOME not set")).join(".tavern"),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -354,7 +358,7 @@ fn client_builder(passphrase: &str) -> matrix_sdk::ClientBuilder {
 
 /// Access token and store passphrase live in the OS keychain, never on disk.
 fn keychain() -> keyring::Result<keyring::Entry> {
-    keyring::Entry::new("tavern", "session")
+    keyring::Entry::new("tavern", &data_dir().to_string_lossy())
 }
 
 async fn restore(saved: String) -> anyhow::Result<Client> {
@@ -527,6 +531,50 @@ async fn send(client: Client, id: OwnedRoomId, body: String) -> anyhow::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs a homeserver with the fixtures from scripts/dev-server.sh:
+    /// `scripts/dev-server.sh && cargo test -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn end_to_end_against_local_homeserver() {
+        let dir = std::env::temp_dir().join(format!("tavern-e2e-{}", std::process::id()));
+        // SAFETY: the only test that touches the environment.
+        unsafe { std::env::set_var("TAVERN_DIR", &dir) };
+
+        let client = login("http://127.0.0.1:8008".into(), "alice".into(), "test-pass-123".into()).await.unwrap();
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let (rooms, spaces) = load_lists(client.clone()).await;
+        let room = |name: &str| rooms.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no room {name}")).id.clone();
+        let (general, random) = (room("general"), room("random"));
+        let space = spaces.iter().find(|s| s.name == "Rust Italia").expect("space in the bar");
+        assert!(space.rooms.contains(&general));
+        assert!(!spaces.iter().any(|s| s.rooms.contains(&random)), "random belongs on Home");
+
+        let newest = load_page(client.clone(), general.clone(), None).await.unwrap();
+        assert_eq!(newest.lines.len(), 50);
+        assert_eq!(newest.lines.last().unwrap().body, "general message 60");
+        let older = load_page(client.clone(), general.clone(), newest.older.clone()).await.unwrap();
+        assert_eq!(older.lines.first().unwrap().body, "general message 1");
+        assert_eq!(older.lines.len(), 10);
+
+        send(client.clone(), general.clone(), "hello from tavern".into()).await.unwrap();
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let mut lines = [older.lines, newest.lines].concat();
+        assert!(merge_latest(&mut lines, load_page(client.clone(), general.clone(), None).await.unwrap().lines));
+        assert_eq!(lines.len(), 61, "scrollback kept after a new message");
+        assert_eq!(lines.last().unwrap().body, "hello from tavern");
+        assert_eq!(lines.last().unwrap().sender, "@alice:localhost");
+        drop(client);
+
+        let restored = restore(keychain().unwrap().get_password().unwrap()).await.unwrap();
+        restored.sync_once(SyncSettings::default()).await.unwrap();
+        assert!(restored.get_room(&general).is_some(), "session restored from keychain");
+
+        restored.logout().await.unwrap();
+        keychain().unwrap().delete_credential().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn id(s: &str) -> OwnedRoomId {
         OwnedRoomId::try_from(format!("!{s}:example.org")).unwrap()
