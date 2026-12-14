@@ -11,10 +11,10 @@ Early MVP. Works today:
 
 - Password login, session restored on restart
 - Spaces as a Discord-style server bar (subspaces folded in), Home for rooms outside any space
-- Last 50 messages of the open room, live via sync
+- Room history with "Load older" scrollback, live via sync
 - Sending plain-text messages (end-to-end encrypted rooms included)
 
-Not yet: scrollback, media, replies, reactions, device verification.
+Not yet: media, replies, reactions, device verification.
 Without verification or key backup, a fresh login cannot read encrypted history sent before it.
 
 ## Run

@@ -50,6 +50,7 @@ struct SpaceItem {
 
 #[derive(Debug, Clone)]
 struct Line {
+    event_id: String,
     sender: String,
     body: String,
 }
@@ -67,6 +68,8 @@ struct App {
     space: Option<OwnedRoomId>,
     selected: Option<OwnedRoomId>,
     lines: Vec<Line>,
+    /// Pagination token for history before `lines`; None once we reach the room's start.
+    older: Option<String>,
     draft: String,
 }
 
@@ -82,7 +85,10 @@ enum Msg {
     Lists(Vec<RoomItem>, Vec<SpaceItem>),
     SelectSpace(Option<OwnedRoomId>),
     Select(OwnedRoomId),
-    Lines(OwnedRoomId, Result<Vec<Line>, String>),
+    /// Newest page of the room.
+    Lines(OwnedRoomId, Result<Page, String>),
+    LoadOlder,
+    Older(OwnedRoomId, Result<Page, String>),
     Draft(String),
     Send,
     Sent(Result<(), String>),
@@ -141,13 +147,34 @@ impl App {
             Msg::Select(id) => {
                 self.selected = Some(id.clone());
                 self.lines.clear();
+                self.older = None;
                 return load_lines_task(self.client.clone().unwrap(), id);
             }
             Msg::Lines(id, res) if Some(&id) == self.selected.as_ref() => match res {
-                Ok(lines) => self.lines = lines,
+                Ok(page) => {
+                    if !merge_latest(&mut self.lines, page.lines) {
+                        self.older = page.older; // no overlap: history restarted from this page
+                    }
+                }
                 Err(e) => self.status = format!("Could not load messages: {e}"),
             },
-            Msg::Lines(..) => {} // stale response for a room we already left
+            Msg::Older(id, res) if Some(&id) == self.selected.as_ref() => match res {
+                Ok(page) => {
+                    self.lines.splice(0..0, page.lines);
+                    self.older = page.older;
+                }
+                Err(e) => self.status = format!("Could not load history: {e}"),
+            },
+            Msg::Lines(..) | Msg::Older(..) => {} // stale response for a room we already left
+            Msg::LoadOlder => {
+                let (Some(client), Some(id), Some(from)) = (self.client.clone(), self.selected.clone(), self.older.take())
+                else {
+                    return Task::none();
+                };
+                return Task::perform(load_page(client, id.clone(), Some(from)), move |r| {
+                    Msg::Older(id.clone(), r.map_err(|e| e.to_string()))
+                });
+            }
             Msg::Draft(s) => self.draft = s,
             Msg::Send => {
                 let (Some(client), Some(id)) = (self.client.clone(), self.selected.clone()) else {
@@ -206,7 +233,14 @@ impl App {
         .width(220);
 
         let timeline = scrollable(
-            column(self.lines.iter().map(|l| column![text(&l.sender).size(12), text(&l.body)].into())).spacing(10),
+            column(
+                self.older
+                    .is_some()
+                    .then(|| button("Load older").style(button::text).on_press(Msg::LoadOlder).into())
+                    .into_iter()
+                    .chain(self.lines.iter().map(|l| column![text(&l.sender).size(12), text(&l.body)].into())),
+            )
+            .spacing(10),
         )
         .anchor_bottom()
         .height(Fill)
@@ -364,22 +398,48 @@ fn initials(name: &str) -> String {
     name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase()
 }
 
-fn load_lines_task(client: Client, id: OwnedRoomId) -> Task<Msg> {
-    Task::perform(load_lines(client, id.clone()), move |r| Msg::Lines(id.clone(), r.map_err(|e| e.to_string())))
+#[derive(Debug, Clone)]
+struct Page {
+    lines: Vec<Line>,
+    older: Option<String>,
 }
 
-async fn load_lines(client: Client, id: OwnedRoomId) -> anyhow::Result<Vec<Line>> {
+fn load_lines_task(client: Client, id: OwnedRoomId) -> Task<Msg> {
+    Task::perform(load_page(client, id.clone(), None), move |r| Msg::Lines(id.clone(), r.map_err(|e| e.to_string())))
+}
+
+/// Folds the newest page into what we have. Returns false when they don't overlap
+/// (more than a page arrived since), in which case `lines` is replaced.
+fn merge_latest(lines: &mut Vec<Line>, latest: Vec<Line>) -> bool {
+    let overlap = latest.first().and_then(|first| lines.iter().position(|l| l.event_id == first.event_id));
+    match overlap {
+        Some(pos) => {
+            lines.truncate(pos);
+            lines.extend(latest);
+            true
+        }
+        None => {
+            *lines = latest;
+            false
+        }
+    }
+}
+
+/// One page of history ending at `from` (None = newest), oldest line first.
+async fn load_page(client: Client, id: OwnedRoomId, from: Option<String>) -> anyhow::Result<Page> {
     let room = client.get_room(&id).ok_or_else(|| anyhow::anyhow!("unknown room"))?;
     let mut opts = MessagesOptions::backward();
     opts.limit = UInt::from(50u32);
+    opts.from = from;
     let page = room.messages(opts).await?;
 
-    Ok(page
+    let lines = page
         .chunk
         .iter()
         .rev()
         .filter_map(|ev| {
             let ev = ev.raw().deserialize().ok()?;
+            let event_id = ev.event_id().to_string();
             let sender = ev.sender().to_string();
             let body = match ev {
                 AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(m)) => {
@@ -393,9 +453,10 @@ async fn load_lines(client: Client, id: OwnedRoomId) -> anyhow::Result<Vec<Line>
                 }
                 _ => return None,
             };
-            Some(Line { sender, body })
+            Some(Line { event_id, sender, body })
         })
-        .collect())
+        .collect();
+    Ok(Page { lines, older: page.end })
 }
 
 async fn send(client: Client, id: OwnedRoomId, body: String) -> anyhow::Result<()> {
@@ -421,6 +482,28 @@ mod tests {
         let got = descendants(&id("space"), &children);
         let want = HashSet::from([id("general"), id("sub"), id("dev"), id("space")]);
         assert_eq!(got, want);
+    }
+
+    fn line(event_id: &str) -> Line {
+        Line { event_id: event_id.into(), sender: String::new(), body: String::new() }
+    }
+
+    fn ids(lines: &[Line]) -> Vec<&str> {
+        lines.iter().map(|l| l.event_id.as_str()).collect()
+    }
+
+    #[test]
+    fn merge_latest_keeps_scrollback_when_pages_overlap() {
+        let mut lines = vec![line("a"), line("b"), line("c")];
+        assert!(merge_latest(&mut lines, vec![line("b"), line("c"), line("d")]));
+        assert_eq!(ids(&lines), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn merge_latest_replaces_on_gap() {
+        let mut lines = vec![line("a"), line("b")];
+        assert!(!merge_latest(&mut lines, vec![line("x"), line("y")]));
+        assert_eq!(ids(&lines), ["x", "y"]);
     }
 
     #[test]
