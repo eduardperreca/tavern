@@ -73,6 +73,8 @@ struct App {
     older: Option<String>,
     draft: String,
     recovery_key: String,
+    /// Dropping this stops the sync loop (on logout).
+    sync: Option<iced::task::Handle>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +99,8 @@ enum Msg {
     RecoveryKey(String),
     Recover,
     Recovered(Result<(), String>),
+    Logout,
+    LoggedOut,
 }
 
 impl App {
@@ -127,7 +131,9 @@ impl App {
             Msg::LoggedIn(Ok(client)) => {
                 self.status = "Syncing…".into();
                 self.client = Some(client.clone());
-                return Task::run(sync_loop(client), Msg::Synced);
+                let (task, handle) = Task::run(sync_loop(client), Msg::Synced).abortable();
+                self.sync = Some(handle.abort_on_drop());
+                return task;
             }
             Msg::Synced(Err(e)) => self.status = format!("Sync error: {e}"),
             Msg::Synced(Ok(touched)) => {
@@ -203,6 +209,20 @@ impl App {
                     |r| Msg::Recovered(r.map_err(|e| e.to_string())),
                 );
             }
+            Msg::Logout => {
+                let client = self.client.take().unwrap();
+                *self = App { homeserver: self.homeserver.clone(), user: self.user.clone(), ..Default::default() };
+                // Clear local secrets even if the server call fails: the user asked to be logged out here.
+                return Task::perform(
+                    async move {
+                        let _ = client.logout().await;
+                        let _ = keychain().and_then(|k| k.delete_credential());
+                        let _ = fs::remove_dir_all(data_dir());
+                    },
+                    |()| Msg::LoggedOut,
+                );
+            }
+            Msg::LoggedOut => {}
             Msg::Recovered(Err(e)) => self.status = format!("Recovery failed: {e}"),
             Msg::Recovered(Ok(())) => {
                 // Keys come from the backup as each event fails to decrypt, so a reopened
@@ -244,7 +264,9 @@ impl App {
             ))
             .spacing(8)
             .padding(8),
-        );
+        )
+        .height(Fill);
+        let space_bar = column![space_bar, container(button("⏻").style(button::text).on_press(Msg::Logout)).padding(8)];
 
         let visible: Box<dyn Fn(&RoomItem) -> bool> = match self.spaces.iter().find(|s| Some(&s.id) == self.space.as_ref()) {
             Some(space) => Box::new(|r| space.rooms.contains(&r.id)),

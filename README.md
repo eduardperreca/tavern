@@ -9,7 +9,7 @@ Built on [matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk) and [i
 
 Early MVP. Works today:
 
-- Password login, session restored on restart
+- Password login, session restored on restart, logout
 - Spaces as a Discord-style server bar (subspaces folded in), Home for rooms outside any space
 - Room history with "Load older" scrollback, live via sync
 - Sending plain-text messages (end-to-end encrypted rooms included)
