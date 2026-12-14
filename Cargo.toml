@@ -1,0 +1,11 @@
+[package]
+name = "tavern"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+iced = { version = "0.14", features = ["tokio"] }
+matrix-sdk = { version = "0.20", features = ["sqlite", "e2e-encryption"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["time"] }
