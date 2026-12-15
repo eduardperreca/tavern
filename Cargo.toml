@@ -14,3 +14,8 @@ tokio = { version = "1.54.2", features = ["time"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
